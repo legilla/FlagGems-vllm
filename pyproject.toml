@@ -122,18 +122,6 @@ exclude-dependencies = [
     "flash_attn_3", "flash_mla", "deep-gemm", "sageattention",
 ]
 
-no-build-isolation-package = ["vllm-musa"]
-
-[tool.uv.sources]
-aiter-dtk = { path = "tools/aiter_wrapper" }
-vllm-musa = { path = "tools/vllm_musa_wrapper" }
-tilelang-musa = { index = "mthreads" }
-
-[[tool.uv.index]]
-name = "mthreads"
-url = "https://dl.mthreads.com/repo/api/pypi/pypi/simple"
-explicit = true
-
 [project.urls]
 Homepage = "https://github.com/flagos-ai/FlagGems-vllm"
 
