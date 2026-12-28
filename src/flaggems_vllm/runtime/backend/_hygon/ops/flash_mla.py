@@ -56,6 +56,8 @@ _NUM_STAGES = 1
 _MIN_SPLITS = 1
 _MAX_SPLITS = 16
 _KPACK = 4
+_KPACK_TIER2 = 2
+_SCHED_LATENCY_TIER2 = "mmac5-ds6"
 _DEFAULT_NUM_CUS = 80
 _CTAS_PER_CU = 2
 _DLDS_RESCALE_TOL = 6.0
@@ -484,16 +486,54 @@ def flash_mla_splitk_attn_kernel(
     acc1 = tl.zeros([BLOCK_H, HALF_DV], dtype=tl.float32)
     bt_base = Req_to_tokens + b_id * stride_bt_b
 
-    # Software-rotated prefetch loop: overlap next-tile HBM loads (k_pe first)
-    # with the loop back-edge and avoid reloading page_id within a page.
+    # Outer loop over pages with constant-trip-count inner tile loop
+    # (TILES_PER_PAGE = PAGE_SIZE // BLOCK_N, e.g. 4 for PAGE_SIZE=64, BLOCK_N=16)
+    # removes the per-tile page-boundary branch and reloads page_id once per page.
+    # Callers guarantee kv_start is aligned to PAGE_SIZE.
+    TILES_PER_PAGE: tl.constexpr = PAGE_SIZE // BLOCK_N
+    n_pages = n_full // TILES_PER_PAGE
+    rem_tiles = n_full - n_pages * TILES_PER_PAGE
+    start_page = kv_start // PAGE_SIZE
     if n_full > 0:
-        page_cur = tl.load(bt_base + kv_start // PAGE_SIZE)
-        r0 = page_cur * PAGE_SIZE + (kv_start % PAGE_SIZE)
+        page_cur = tl.load(bt_base + start_page)
+        r0 = page_cur * PAGE_SIZE
         rp0 = Kv_cache + (r0 + offs_n[:, None]) * HEAD_DIM
         kp_cur = tl.load(rp0 + cp)
         k0_cur = tl.load(rp0 + c0)
         k1_cur = tl.load(rp0 + c1)
-        for tile in tl.range(0, n_full, num_stages=1):
+        for pg in tl.range(0, n_pages, num_stages=1):
+            for sub in tl.range(0, TILES_PER_PAGE, num_stages=1):
+                qk = tl.dot(q0, tl.trans(k0_cur))
+                qk = tl.dot(q1, tl.trans(k1_cur), acc=qk)
+                qk = tl.dot(q_pe, tl.trans(kp_cur), acc=qk)
+                qk = qk * sm_scale_log2e
+
+                local_max = tl.max(qk, axis=1)
+                new_max = tl.maximum(e_max, local_max)
+                re_scale = tl.exp2(e_max - new_max)
+                p = tl.exp2(qk - new_max[:, None])
+                e_sum = e_sum * re_scale + tl.sum(p, axis=1)
+                acc0 = acc0 * re_scale[:, None]
+                acc1 = acc1 * re_scale[:, None]
+                e_max = new_max
+                p_bf16 = p.to(k0_cur.dtype, fp_downcast_rounding="rtz")
+                acc0 = tl.dot(p_bf16, k0_cur, acc=acc0)
+                acc1 = tl.dot(p_bf16, k1_cur, acc=acc1)
+
+                if sub + 1 < TILES_PER_PAGE:
+                    rn = r0 + (sub + 1) * BLOCK_N
+                    rpn = Kv_cache + (rn + offs_n[:, None]) * HEAD_DIM
+                    kp_cur = tl.load(rpn + cp)
+                    k0_cur = tl.load(rpn + c0)
+                    k1_cur = tl.load(rpn + c1)
+                elif (pg + 1) * TILES_PER_PAGE < n_full:
+                    page_cur = tl.load(bt_base + start_page + pg + 1)
+                    r0 = page_cur * PAGE_SIZE
+                    rpn = Kv_cache + (r0 + offs_n[:, None]) * HEAD_DIM
+                    kp_cur = tl.load(rpn + cp)
+                    k0_cur = tl.load(rpn + c0)
+                    k1_cur = tl.load(rpn + c1)
+        for sub in tl.range(0, rem_tiles, num_stages=1):
             qk = tl.dot(q0, tl.trans(k0_cur))
             qk = tl.dot(q1, tl.trans(k1_cur), acc=qk)
             qk = tl.dot(q_pe, tl.trans(kp_cur), acc=qk)
@@ -511,11 +551,8 @@ def flash_mla_splitk_attn_kernel(
             acc0 = tl.dot(p_bf16, k0_cur, acc=acc0)
             acc1 = tl.dot(p_bf16, k1_cur, acc=acc1)
 
-            if tile + 1 < n_full:
-                tok_n = kv_start + (tile + 1) * BLOCK_N
-                if (tok_n % PAGE_SIZE) == 0:
-                    page_cur = tl.load(bt_base + tok_n // PAGE_SIZE)
-                rn = page_cur * PAGE_SIZE + (tok_n % PAGE_SIZE)
+            if sub + 1 < rem_tiles:
+                rn = r0 + (sub + 1) * BLOCK_N
                 rpn = Kv_cache + (rn + offs_n[:, None]) * HEAD_DIM
                 kp_cur = tl.load(rpn + cp)
                 k0_cur = tl.load(rpn + c0)
@@ -860,9 +897,11 @@ def _run_hygon_bp2(
 
     extra_opts = {}
     if "kpack" in opt_names:
-        extra_opts["kpack"] = _KPACK
+        extra_opts["kpack"] = _KPACK_TIER2
     if "waves_per_eu" in opt_names:
         extra_opts["waves_per_eu"] = 1
+    if "sched_latency" in opt_names:
+        extra_opts["sched_latency"] = _SCHED_LATENCY_TIER2
 
     grid_attn = (n_head_groups, b, num_splits)
     flash_mla_splitk_attn_kernel[grid_attn](
